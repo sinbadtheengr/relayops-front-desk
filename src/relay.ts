@@ -1,8 +1,10 @@
 import type { FastifyBaseLogger, FastifyInstance } from "fastify";
 import type { WebSocket } from "ws";
-import type { BetaMessageParam, BetaTextBlockParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
-import { streamTurn } from "./llm.js";
+import type { BetaTextBlockParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
+import { runTurn } from "./agent.js";
 import { callContextNote } from "./prompt.js";
+import type { Transcript } from "./providers/types.js";
+import type { ToolContext } from "./tools.js";
 import { verifyRelayToken } from "./twiml.js";
 
 /** Messages Conversation Relay sends us. https://www.twilio.com/docs/voice/conversationrelay/websocket-messages */
@@ -23,32 +25,38 @@ type RelayInbound =
   | { type: string; [k: string]: unknown };
 
 const APOLOGY = "Sorry, I'm having a little trouble on my end. Could you say that again?";
-const REFUSAL_LINE = "I'm not able to help with that over the phone, but I'd be happy to have someone from our team follow up with you.";
 
 interface ActiveTurn {
   id: number;
   controller: AbortController;
-  /** Text generated so far (sent to TTS). */
-  text: string;
+  /** Set once the turn was cut off, so a barge-in is only recorded once. */
+  interrupted: boolean;
+  /** What the caller heard before cutting in. */
+  heard?: string;
 }
 
 /**
- * One phone call. Owns the Claude transcript and the in-flight turn.
+ * One phone call. Owns the transcript and the in-flight turn.
  *
  * Barge-in: when the caller talks over the agent, Conversation Relay stops TTS and sends
- * `interrupt` with the part of our reply the caller actually heard. We abort the Claude stream
- * (if it is still generating) and tell the model on the next turn what was heard.
+ * `interrupt` with the part of our reply the caller actually heard. We abort the model stream
+ * immediately and tell the model on the next turn what was heard. A tool that is already running
+ * (such as a booking) finishes, and its result is recorded.
  *
- * The transcript is kept append-only: completed assistant turns are stored exactly as returned
- * (thinking blocks included, never trimmed afterwards), and the "you were interrupted" note goes
- * into the *next* user message rather than editing history. That keeps prompt caching warm and
- * satisfies the API's history-editing check for replayed thinking blocks.
+ * Caller utterances are processed one at a time: a new one waits until the previous turn has
+ * finished writing to the transcript, which keeps every tool_use paired with its tool_result.
+ *
+ * The transcript is append-only: completed model output is stored exactly as returned (thinking
+ * blocks included) and interruption notes go into the *next* user message instead of editing
+ * history. That keeps prompt caching warm and satisfies the API's history-editing check.
  */
 class CallSession {
-  private messages: BetaMessageParam[] = [];
+  private messages: Transcript = [];
   private active: ActiveTurn | null = null;
   private nextTurnId = 1;
   private pendingNotes: string[] = [];
+  private queue: Promise<void> = Promise.resolve();
+  private ctx: ToolContext | null = null;
   private callSid = "";
   private closed = false;
 
@@ -92,109 +100,107 @@ class CallSession {
       return;
     }
     this.log.info({ callSid: msg.callSid, from: msg.from, direction: msg.direction }, "Relay session started");
+    this.ctx = {
+      callSid: msg.callSid,
+      callerPhone: msg.from,
+      log: (obj, text) => this.log.info({ callSid: msg.callSid, ...obj }, text),
+    };
     this.pendingNotes.push(callContextNote(msg.from));
   }
 
   private onPrompt(msg: Extract<RelayInbound, { type: "prompt" }>) {
     if (msg.last === false) return; // partial transcript; wait for the final one
     const utterance = msg.voicePrompt?.trim();
-    if (!utterance || !this.callSid) return;
+    if (!utterance || !this.ctx) return;
     this.log.info({ callSid: this.callSid, caller: utterance }, "Caller said");
 
-    // Caller spoke while we were still generating (no interrupt event, e.g. silence-gap
-    // speech before TTS started). Treat it as a barge-in with nothing heard.
-    if (this.active) this.cancelActive("");
+    // Caller spoke while we were still working, without an interrupt event (TTS hadn't started).
+    // Treat it as a barge-in where nothing was heard.
+    if (this.active && !this.active.interrupted) this.interruptActive("");
 
-    const content: BetaTextBlockParam[] = [
-      ...this.pendingNotes.map((text) => ({ type: "text" as const, text })),
-      { type: "text", text: utterance },
-    ];
-    this.pendingNotes = [];
-    this.appendUser(content);
-    void this.runTurn();
+    this.queue = this.queue.then(() => this.respond(utterance)).catch((err) => {
+      this.log.error({ err, callSid: this.callSid }, "Turn queue error");
+    });
   }
 
   private onInterrupt(msg: Extract<RelayInbound, { type: "interrupt" }>) {
     const heard = (msg.utteranceUntilInterrupt ?? "").trim();
     this.log.info({ callSid: this.callSid, heard, ms: msg.durationUntilInterruptMs }, "Barge-in");
-    if (this.active) {
-      this.cancelActive(heard);
-    } else {
-      // Generation had finished but TTS was still playing. The full reply is already in the
-      // transcript; tell the model how much of it the caller heard.
+    if (this.active && !this.active.interrupted) {
+      this.interruptActive(heard);
+    } else if (!this.active) {
+      // Generation had finished but TTS was still playing: the full reply is in the transcript,
+      // so tell the model how much of it the caller heard.
       this.pendingNotes.push(interruptNote(heard));
+      if (this.ctx) this.ctx.lastAgentSaid = heard;
     }
   }
 
-  /** Abort the in-flight Claude stream and record what exists of the reply. */
-  private cancelActive(heard: string) {
-    const turn = this.active;
-    if (!turn) return;
-    this.active = null;
-    turn.controller.abort();
-    // The aborted reply never completed, so we store its text (no thinking blocks) as a new
-    // assistant message. Nothing earlier in the transcript changes.
-    const partial = turn.text.trim();
-    this.messages.push({
-      role: "assistant",
-      content: [{ type: "text", text: partial || "(I started to respond but was interrupted.)" }],
-    });
+  private interruptActive(heard: string) {
+    if (!this.active) return;
+    this.active.interrupted = true;
+    this.active.heard = heard;
+    this.active.controller.abort();
     this.pendingNotes.push(interruptNote(heard));
   }
 
   private appendUser(content: BetaTextBlockParam[]) {
     const last = this.messages.at(-1);
-    // Two user turns in a row (e.g. the previous reply failed): extend the pending user turn.
-    // No assistant reply follows it yet, so nothing depends on its exact contents.
-    if (last?.role === "user" && Array.isArray(last.content)) {
-      last.content.push(...content);
+    // The previous turn ended on a user message (tool results after a barge-in, or a failed reply):
+    // extend it. No assistant reply follows it yet, so nothing depends on its exact contents.
+    if (last?.role === "user") {
+      const existing = typeof last.content === "string" ? [{ type: "text" as const, text: last.content }] : last.content ?? [];
+      last.content = [...existing, ...content] as typeof last.content;
     } else {
       this.messages.push({ role: "user", content });
     }
   }
 
-  private async runTurn() {
-    const turn: ActiveTurn = { id: this.nextTurnId++, controller: new AbortController(), text: "" };
+  private async respond(utterance: string) {
+    if (this.closed || !this.ctx) return;
+    this.appendUser([
+      ...this.pendingNotes.map((text) => ({ type: "text" as const, text })),
+      { type: "text", text: utterance },
+    ]);
+    this.pendingNotes = [];
+    this.ctx.lastCallerSaid = utterance;
+
+    const turn: ActiveTurn = { id: this.nextTurnId++, controller: new AbortController(), interrupted: false };
     this.active = turn;
     const started = Date.now();
     let firstTokenAt = 0;
 
     try {
-      const result = await streamTurn(
+      const outcome = await runTurn(
         this.messages,
-        (delta) => {
-          if (this.active?.id !== turn.id) return;
+        this.ctx,
+        (text) => {
+          if (turn.interrupted) return;
           if (!firstTokenAt) firstTokenAt = Date.now();
-          turn.text += delta;
-          this.send({ type: "text", token: delta, last: false });
+          this.send({ type: "text", token: text, last: false });
         },
         turn.controller.signal,
       );
-
-      // A barge-in already recorded this turn and moved on.
-      if (this.active?.id !== turn.id || result.kind === "aborted") return;
-      this.active = null;
-
-      if (result.refused) {
-        this.log.warn({ callSid: this.callSid }, "Model refused");
-        if (!result.text) this.send({ type: "text", token: REFUSAL_LINE, last: false });
-        this.messages.push({ role: "assistant", content: [{ type: "text", text: result.text || REFUSAL_LINE }] });
-      } else {
-        this.messages.push({ role: "assistant", content: result.content });
-      }
-      this.send({ type: "text", token: "", last: true });
+      if (!turn.interrupted) this.send({ type: "text", token: "", last: true });
+      this.ctx.lastAgentSaid = turn.interrupted ? turn.heard ?? "" : outcome.text;
       this.log.info(
-        { callSid: this.callSid, agent: result.text, ttftMs: firstTokenAt ? firstTokenAt - started : null, totalMs: Date.now() - started },
+        {
+          callSid: this.callSid,
+          outcome: outcome.kind,
+          agent: outcome.text,
+          steps: outcome.steps,
+          ttftMs: firstTokenAt ? firstTokenAt - started : null,
+          totalMs: Date.now() - started,
+        },
         "Agent said",
       );
     } catch (err) {
-      if (this.active?.id !== turn.id) return;
-      this.active = null;
-      this.log.error({ err, callSid: this.callSid }, "Claude turn failed");
-      // Keep whatever was already spoken; append the apology so the transcript matches the call.
-      const spoken = turn.text.trim();
-      this.messages.push({ role: "assistant", content: [{ type: "text", text: `${spoken} ${APOLOGY}`.trim() }] });
-      this.send({ type: "text", token: (spoken ? " " : "") + APOLOGY, last: true });
+      this.log.error({ err, callSid: this.callSid }, "Turn failed");
+      // The transcript ends on a user message here; record the apology so it matches the call.
+      this.messages.push({ role: "assistant", content: [{ type: "text", text: APOLOGY }] });
+      if (!turn.interrupted) this.send({ type: "text", token: (firstTokenAt ? " " : "") + APOLOGY, last: true });
+    } finally {
+      if (this.active?.id === turn.id) this.active = null;
     }
   }
 
@@ -206,8 +212,7 @@ class CallSession {
   close() {
     this.closed = true;
     this.active?.controller.abort();
-    this.active = null;
-    this.log.info({ callSid: this.callSid, turns: this.messages.length }, "Relay session closed");
+    this.log.info({ callSid: this.callSid, messages: this.messages.length }, "Relay session closed");
   }
 }
 

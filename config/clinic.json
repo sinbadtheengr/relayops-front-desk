@@ -1,0 +1,94 @@
+{
+  "_note": "Sample data for a fictional clinic. Replace with your own; prices are illustrative, not quotes.",
+  "name": "Lumière Aesthetics",
+  "timeZone": "America/Toronto",
+  "address": "123 Example Avenue, Suite 200, Toronto, Ontario",
+  "phone": "+13652993195",
+  "email": "hello@example.com",
+  "hours": {
+    "monday": ["10:00", "18:00"],
+    "tuesday": ["10:00", "19:00"],
+    "wednesday": ["10:00", "19:00"],
+    "thursday": ["10:00", "19:00"],
+    "friday": ["10:00", "17:00"],
+    "saturday": ["10:00", "15:00"],
+    "sunday": null
+  },
+  "consult": {
+    "name": "Complimentary consultation",
+    "durationMinutes": 30,
+    "price": 0,
+    "description": "A one-on-one assessment with a licensed injector or skin therapist to build a treatment plan."
+  },
+  "policies": [
+    "Consultations are free and required before a first injectable treatment.",
+    "Please give at least 24 hours notice to cancel or reschedule.",
+    "Clients must be 18 or older for injectable treatments."
+  ],
+  "services": [
+    {
+      "id": "neuromodulator",
+      "name": "Botox and other neuromodulators",
+      "category": "injectables",
+      "priceFrom": 12,
+      "priceUnit": "per unit",
+      "typicalTotal": "most areas are about 200 to 450 dollars",
+      "durationMinutes": 30,
+      "notes": "Softens forehead lines, frown lines and crow's feet. Results usually last about three to four months."
+    },
+    {
+      "id": "lip-filler",
+      "name": "Lip filler",
+      "category": "injectables",
+      "priceFrom": 550,
+      "priceUnit": "per syringe",
+      "durationMinutes": 45,
+      "notes": "Hyaluronic acid filler for volume and shape. Results usually last about six to twelve months."
+    },
+    {
+      "id": "dermal-filler",
+      "name": "Dermal filler for cheeks, chin and jawline",
+      "category": "injectables",
+      "priceFrom": 650,
+      "priceUnit": "per syringe",
+      "durationMinutes": 60,
+      "notes": "Restores volume and contour. Results usually last about nine to eighteen months."
+    },
+    {
+      "id": "laser-hair-removal",
+      "name": "Laser hair removal",
+      "category": "laser",
+      "priceFrom": 79,
+      "priceUnit": "per session, small area",
+      "durationMinutes": 30,
+      "notes": "Most clients need six to eight sessions. Package pricing is available."
+    },
+    {
+      "id": "chemical-peel",
+      "name": "Chemical peel",
+      "category": "skin",
+      "priceFrom": 150,
+      "priceUnit": "per treatment",
+      "durationMinutes": 45,
+      "notes": "Improves tone, texture and pigmentation. Some peeling for a few days afterwards."
+    },
+    {
+      "id": "microneedling",
+      "name": "Microneedling",
+      "category": "skin",
+      "priceFrom": 299,
+      "priceUnit": "per treatment",
+      "durationMinutes": 60,
+      "notes": "Stimulates collagen for texture, pores and acne scarring. Usually a series of three."
+    },
+    {
+      "id": "hydrafacial",
+      "name": "HydraFacial",
+      "category": "skin",
+      "priceFrom": 199,
+      "priceUnit": "per treatment",
+      "durationMinutes": 45,
+      "notes": "Cleansing, exfoliation and hydration with no downtime."
+    }
+  ]
+}

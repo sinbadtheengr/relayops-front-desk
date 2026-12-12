@@ -10,6 +10,13 @@ function optional(name: string, fallback = ""): string {
   return process.env[name]?.trim() || fallback;
 }
 
+function parseThink(value: string): boolean | undefined {
+  const v = value.trim().toLowerCase();
+  if (!v) return undefined;
+  if (v === "true" || v === "false") return v === "true";
+  throw new Error(`OLLAMA_THINK must be "true", "false" or empty (got "${value}")`);
+}
+
 function parseProvider(value: string): "anthropic" | "ollama" {
   const v = value.toLowerCase();
   if (v !== "anthropic" && v !== "ollama") {
@@ -34,12 +41,13 @@ export const config = {
   llmProvider: parseProvider(optional("LLM_PROVIDER", "anthropic")),
   ollamaUrl: optional("OLLAMA_URL", "http://127.0.0.1:11434").replace(/\/+$/, ""),
   ollamaModel: optional("OLLAMA_MODEL", "qwen2.5:7b"),
+  /** "true"/"false" sends Ollama's `think` flag (thinking models such as qwen3); empty leaves it out. */
+  ollamaThink: parseThink(optional("OLLAMA_THINK", "")),
 
   anthropicApiKey: optional("ANTHROPIC_API_KEY"),
   claudeModel: optional("AGENT_MODEL", "claude-opus-5-5"),
   claudeEffort: optional("AGENT_EFFORT", "low") as "low" | "medium" | "high" | "xhigh" | "max",
 
-  businessName: optional("BUSINESS_NAME", "Lumière Aesthetics"),
   ttsProvider: optional("TTS_PROVIDER"),
   ttsVoice: optional("TTS_VOICE"),
 };
