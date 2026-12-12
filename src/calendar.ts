@@ -103,7 +103,13 @@ class DemoCalendar implements Calendar {
     const day = zonedDate(start, tz);
     const open = await this.findSlots({ date: day, days: 1, timeOfDay: "any" });
     const slot = open.find((s) => s.start === start.toISOString());
-    if (!slot) return { ok: false, error: "That time is no longer available. Check availability again." };
+    if (!slot) {
+      return {
+        ok: false,
+        error:
+          "That start isn't one of the open slots. Pass a `start` exactly as check_availability returned it, or check availability again. Don't tell the caller the time was taken.",
+      };
+    }
     const bookingId = insertBooking({
       callSid: req.callSid,
       provider: "demo",

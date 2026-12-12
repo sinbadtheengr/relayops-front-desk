@@ -2,8 +2,8 @@ import { z } from "zod";
 import { calendar, pickSpread, type TimeOfDay } from "./calendar.js";
 import { clinic } from "./clinic.js";
 import { escapeHtml, sendEmail } from "./email.js";
-import { insertLead, setLeadStatus } from "./store.js";
-import { spokenDateTime, zonedDate } from "./time.js";
+import { addDoNotCall, insertLead, setLeadStatus, updateOutboundCall, type OutboundCall } from "./store.js";
+import { localStampToUtc, spokenDateTime, zonedDate, zonedStamp } from "./time.js";
 
 /** Per-call state the tools can read and update. */
 export interface ToolContext {
@@ -15,6 +15,12 @@ export interface ToolContext {
   lastCallerSaid?: string;
   /** What the caller heard from the agent in the previous turn (cut short on barge-in). */
   lastAgentSaid?: string;
+  /** Set on outbound reactivation calls: the record the call was placed for. */
+  outbound?: OutboundCall;
+  /** Set once book_consult succeeds on this call. */
+  bookedThisCall?: boolean;
+  /** Hang up once the agent's current reply has been spoken. */
+  endCallAfterReply?: () => void;
   log: (obj: object, msg: string) => void;
 }
 
@@ -84,6 +90,21 @@ export function dollarsInWords(n: number): string {
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD");
 const phone = z.string().min(7).max(20);
 
+/** "J, L, E, E at example dot com" -> "jlee@example.com": models often pass the email as it was spoken. */
+export function normalizeSpokenEmail(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  let s = raw.trim().toLowerCase();
+  if (s.includes("@") && !/\s/.test(s)) return s;
+  s = s
+    .replace(/\s+(at)\s+/g, "@")
+    .replace(/\s+(dot)\s+/g, ".")
+    .replace(/\s+(underscore)\s+/g, "_")
+    .replace(/\s+(dash|hyphen)\s+/g, "-")
+    .replace(/[\s,]+/g, "");
+  return s;
+}
+const email = z.preprocess(normalizeSpokenEmail, z.email());
+
 const getServices = defineTool({
   name: "get_services",
   description:
@@ -120,7 +141,7 @@ const getServices = defineTool({
 const checkAvailability = defineTool({
   name: "check_availability",
   description:
-    "Find open consultation times. Returns a few options spread across the window, each with an exact `start` to pass to book_consult and a `spoken` form to say to the caller.",
+    "Find open consultation times. Returns a few options spread across the window, each with a `start` (clinic local time, e.g. 2026-12-15T13:00) to pass to book_consult unchanged and a `spoken` form to say to the caller.",
   filler: "Let me check the calendar.",
   schema: z.object({
     date: isoDate.describe("First day to search, YYYY-MM-DD, in the clinic's local time zone"),
@@ -136,7 +157,8 @@ const checkAvailability = defineTool({
       timeZone: clinic.timeZone,
       searched: { from, days, timeOfDay: time_of_day },
       totalOpen: slots.length,
-      slots: offered,
+      // Local wall-clock stamps: models copy these far more reliably than UTC timestamps.
+      slots: offered.map((s) => ({ start: zonedStamp(new Date(s.start), clinic.timeZone), spoken: s.spoken })),
       ...(slots.length === 0 ? { hint: "Nothing open in that window. Offer to search later days or another time of day." } : {}),
     };
   },
@@ -148,15 +170,16 @@ const bookConsult = defineTool({
     "Book a consultation at a time returned by check_availability. Only call this after reading the date, time, name and email back to the caller and hearing a clear yes. Sends the confirmation email automatically when an email is given.",
   filler: "One moment while I book that for you.",
   schema: z.object({
-    start: z.string().describe("The exact `start` value of the chosen slot from check_availability"),
+    start: z.string().describe("The `start` of the chosen slot from check_availability, unchanged, e.g. 2026-12-15T13:00"),
     service: z.string().min(2).max(200).describe("What the consultation is about, e.g. 'lip filler'"),
     name: z.string().min(2).max(100).describe("Caller's full name"),
-    email: z.email().optional().describe("Caller's email, spelled out and confirmed"),
+    email: email.optional().describe("Caller's email as an address, e.g. jlee@example.com"),
     phone: phone.optional().describe("Best phone number; defaults to the caller ID"),
     notes: z.string().max(500).optional(),
     caller_confirmed: z.literal(true).describe("Must be true: the caller explicitly confirmed these details"),
   }),
-  async run(input, ctx) {
+  async run(rawInput, ctx) {
+    const input = { ...rawInput, start: localStampToUtc(rawInput.start, clinic.timeZone) };
     const unconfirmed = confirmationProblem(input, ctx);
     if (unconfirmed) {
       ctx.log({ tool: "book_consult", caller: ctx.lastCallerSaid }, "Booking held for confirmation");
@@ -186,6 +209,8 @@ const bookConsult = defineTool({
     });
     if (!result.ok) return { booked: false, error: result.error, note: NOT_DONE };
     setLeadStatus(ctx.leadId, "booked");
+    ctx.bookedThisCall = true;
+    if (ctx.outbound) updateOutboundCall(ctx.outbound.id, { outcome: "rebooked" });
 
     let email: { sent: boolean; mode?: string } = { sent: false };
     if (input.email) {
@@ -209,7 +234,7 @@ const captureLead = defineTool({
   schema: z.object({
     name: z.string().min(2).max(100),
     phone: phone.optional().describe("Defaults to the caller ID"),
-    email: z.email().optional(),
+    email: email.optional(),
     interest: z.string().min(2).max(200).describe("Service or question they're interested in"),
     notes: z.string().max(1000).optional().describe("Anything the team should know, including best time to call back"),
   }),
@@ -237,7 +262,37 @@ const captureLead = defineTool({
   },
 });
 
-export const TOOLS = [getServices, checkAvailability, bookConsult, captureLead];
+const OUTCOMES = ["rebooked", "call_back_later", "not_interested", "do_not_call", "wrong_person", "other"] as const;
+
+const recordOutreachOutcome = defineTool({
+  name: "record_outreach_outcome",
+  description:
+    "Outbound reactivation calls only. Record how the call went, once, right before your goodbye. do_not_call adds the number to the do-not-call list. Set end_call to hang up after your goodbye line.",
+  schema: z.object({
+    outcome: z.enum(OUTCOMES),
+    notes: z.string().max(500).optional().describe("Short note for the clinic team, e.g. best time to call back"),
+    end_call: z.boolean().default(true),
+  }),
+  async run({ outcome, notes, end_call }, ctx) {
+    if (!ctx.outbound) return { recorded: false, error: "This is an inbound call; there is no outreach to record." };
+    if (outcome === "rebooked" && !ctx.bookedThisCall) {
+      return {
+        recorded: false,
+        error: "Nothing has been booked on this call, so the outcome can't be rebooked. Keep helping them, or pick the outcome that fits.",
+        note: NOT_DONE,
+      };
+    }
+    updateOutboundCall(ctx.outbound.id, { outcome, outcome_notes: notes ?? null });
+    if (outcome === "do_not_call") addDoNotCall(ctx.outbound.phone, `call ${ctx.callSid}`);
+    if (end_call) ctx.endCallAfterReply?.();
+    return {
+      recorded: true,
+      ...(end_call ? { next: "Say a short, warm goodbye now. The call hangs up after it." } : {}),
+    };
+  },
+});
+
+export const TOOLS = [getServices, checkAvailability, bookConsult, captureLead, recordOutreachOutcome];
 const byName = new Map<string, ToolDef<z.ZodType>>(TOOLS.map((t) => [t.name, t as unknown as ToolDef<z.ZodType>]));
 
 export interface ToolSpec {

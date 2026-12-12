@@ -49,6 +49,18 @@ export function zonedWeekday(date: string, timeZone: string): string {
   return partsIn(zonedToUtc(date, "12:00", timeZone), timeZone).weekday;
 }
 
+/** Local wall-clock stamp in a zone, "YYYY-MM-DDTHH:MM" (no offset). */
+export function zonedStamp(date: Date, timeZone: string): string {
+  const p = partsIn(date, timeZone);
+  return `${zonedDate(date, timeZone)}T${String(p.hour).padStart(2, "0")}:${String(p.minute).padStart(2, "0")}`;
+}
+
+/** "2026-12-15T13:00" in the zone -> UTC ISO. Strings with Z or an offset are returned as they are. */
+export function localStampToUtc(stamp: string, timeZone: string): string {
+  const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::00)?$/.exec(stamp.trim());
+  return m ? zonedToUtc(m[1], m[2], timeZone).toISOString() : stamp;
+}
+
 export function zonedHour(date: Date, timeZone: string): number {
   return partsIn(date, timeZone).hour;
 }

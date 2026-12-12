@@ -4,6 +4,7 @@ import websocket from "@fastify/websocket";
 import { config, setPublicUrl, wsUrl } from "./config.js";
 import { registerTwimlRoutes } from "./twiml.js";
 import { registerRelayRoute } from "./relay.js";
+import { registerOutboundRoutes } from "./outbound.js";
 import { warmOllama } from "./providers/ollama.js";
 import { calendar } from "./calendar.js";
 
@@ -20,6 +21,7 @@ await app.register(websocket);
 app.get("/health", async () => ({ ok: true, publicUrl: config.publicUrl || null }));
 registerTwimlRoutes(app);
 registerRelayRoute(app);
+registerOutboundRoutes(app);
 
 await app.listen({ port: config.port, host: "0.0.0.0" });
 
@@ -57,7 +59,7 @@ if (config.llmProvider === "ollama") {
 if (config.publicUrl) {
   const line = "=".repeat(72);
   console.log(
-    `\n${line}\n  RelayOps Front Desk is live\n\n  Twilio "A call comes in" webhook (HTTP POST):\n    ${config.publicUrl}/incoming-call\n\n  Conversation Relay socket: ${wsUrl()}\n  LLM: ${modelLine}\n  Calendar: ${calendar.kind === "calcom" ? "Cal.com" : "local demo calendar (set CALCOM_API_KEY + CALCOM_EVENT_TYPE_ID for Cal.com)"}\n  Email: ${process.env.SENDGRID_API_KEY && process.env.EMAIL_FROM ? `SendGrid from ${process.env.EMAIL_FROM}` : "dry run to data/outbox (set SENDGRID_API_KEY + EMAIL_FROM to send)"}\n${line}\n`,
+    `\n${line}\n  RelayOps Front Desk is live\n\n  Twilio "A call comes in" webhook (HTTP POST):\n    ${config.publicUrl}/incoming-call\n\n  Conversation Relay socket: ${wsUrl()}\n  LLM: ${modelLine}\n  Calendar: ${calendar.kind === "calcom" ? "Cal.com" : "local demo calendar (set CALCOM_API_KEY + CALCOM_EVENT_TYPE_ID for Cal.com)"}\n  Reactivation calls page: ${config.adminPassword ? `${config.publicUrl}/admin` : "off (set ADMIN_PASSWORD)"}\n  Email: ${process.env.SENDGRID_API_KEY && process.env.EMAIL_FROM ? `SendGrid from ${process.env.EMAIL_FROM}` : "dry run to data/outbox (set SENDGRID_API_KEY + EMAIL_FROM to send)"}\n${line}\n`,
   );
 }
 

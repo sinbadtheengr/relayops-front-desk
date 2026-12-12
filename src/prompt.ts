@@ -1,4 +1,5 @@
 import { clinic, hoursText, type Weekday } from "./clinic.js";
+import type { OutboundCall } from "./store.js";
 import { addDays, zonedDate, zonedWeekday } from "./time.js";
 
 /**
@@ -28,6 +29,13 @@ Tools:
 - capture_lead: use it when the caller doesn't want to book now, wants a call back, or asks something you can't answer. Confirm their name and best number first.
 - After a successful booking, tell the caller the time and that a confirmation email is on its way (only if one was sent).
 
+Outbound reactivation calls:
+- Some calls are ones you placed to a past client, to invite them back. The call context says so and gives what the clinic told you about them. Otherwise every call is an inbound caller.
+- On those calls the greeting already said who you are and asked for the client by first name. Until the person confirms they are that client, do not mention their past treatment, visit or any other detail. If it is someone else, or the client isn't available, offer to have them call the clinic back, record the outcome as wrong_person, say goodbye and end the call. Do not leave details with them.
+- Once they confirm, say in a sentence why you are calling: it has been a while since their last visit, and you'd be happy to find them a time to come back. Then ask whether they'd like to hear some times. Use check_availability and book_consult exactly as for inbound callers; their name and phone number are already known, so confirm those instead of asking for them.
+- Never be pushy. If they say no, thank them warmly and end the call. If they ask not to be called again, apologize, tell them they won't be called again, and record the outcome as do_not_call.
+- Before saying goodbye on these calls, call record_outreach_outcome once with end_call set to true; your goodbye line plays and then the call hangs up.
+
 Safety and scope:
 - Never give medical advice, diagnose, or say whether a treatment is right for someone. Say a licensed injector or clinician will assess that at the consultation.
 - If the caller describes a medical emergency, a severe reaction, trouble breathing, or vision changes after a treatment, tell them to call 911 or go to the nearest emergency department right away.
@@ -51,6 +59,39 @@ export function callContextNote(from: string | undefined): string {
     return `${label} ${d}${clinic.hours[weekday as Weekday] ? "" : " (closed)"}`;
   }).join(", ");
   return `[Call context: caller ID ${from || "unknown"}. It is now ${spoken} in Toronto. Dates for the next two weeks: ${upcoming}. The caller has just heard the welcome greeting.]`;
+}
+
+/** First user-turn note for an outbound reactivation call. */
+export function outboundContextNote(call: OutboundCall): string {
+  const details = [
+    `client first name ${call.first_name}${call.last_name ? `, last name ${call.last_name}` : ""}`,
+    `phone ${call.phone}`,
+    call.last_service ? `last service: ${call.last_service}` : "",
+    call.last_visit ? `last visit: ${call.last_visit}` : "",
+    call.notes ? `clinic notes: ${call.notes}` : "",
+  ].filter(Boolean);
+  return (
+    callContextNote(call.phone).replace("caller ID", "outbound call to").replace(/\]$/, "") +
+    ` This is an outbound reactivation call you placed. What the clinic told you: ${details.join("; ")}.` +
+    ` The greeting asked whether you are speaking with ${call.first_name}; do not share these details until they confirm.]`
+  );
+}
+
+/** Spoken first on an outbound call: who we are, that it's automated, and an identity check. */
+export function outboundGreeting(call: OutboundCall): string {
+  return `Hi, this is the virtual assistant from ${clinic.name}, an automated call. Am I speaking with ${call.first_name}?`;
+}
+
+/** Left on an answering machine. Names no treatment: someone else may hear it. */
+export function voicemailText(call: OutboundCall): string {
+  // "+13652993195" -> "3 6 5, 2 9 9, 3 1 9 5" so TTS reads it digit by digit.
+  const digits = (clinic.phone ?? "").replace(/^\+1/, "").replace(/\D/g, "");
+  const spoken =
+    digits.length === 10
+      ? [digits.slice(0, 3), digits.slice(3, 6), digits.slice(6)].map((g) => g.split("").join(" ")).join(", ")
+      : "";
+  const callBack = spoken ? `Please call us back at ${spoken} whenever it suits you.` : "Please give us a call back whenever it suits you.";
+  return `Hi, this is the virtual assistant from ${clinic.name}, calling for ${call.first_name}. We'd love to see you again. ${callBack} Thank you, and have a great day.`;
 }
 
 export function welcomeGreeting(): string {

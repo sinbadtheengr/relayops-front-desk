@@ -2,7 +2,8 @@ import type { FastifyBaseLogger, FastifyInstance } from "fastify";
 import type { WebSocket } from "ws";
 import type { BetaTextBlockParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import { runTurn } from "./agent.js";
-import { callContextNote } from "./prompt.js";
+import { callContextNote, outboundContextNote } from "./prompt.js";
+import { getOutboundCall } from "./store.js";
 import type { Transcript } from "./providers/types.js";
 import type { ToolContext } from "./tools.js";
 import { verifyRelayToken } from "./twiml.js";
@@ -59,6 +60,9 @@ class CallSession {
   private ctx: ToolContext | null = null;
   private callSid = "";
   private closed = false;
+  /** Set by record_outreach_outcome: hang up once the current reply has been spoken. */
+  private endRequested = false;
+  private hangupTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private ws: WebSocket,
@@ -94,18 +98,50 @@ class CallSession {
 
   private onSetup(msg: Extract<RelayInbound, { type: "setup" }>) {
     this.callSid = msg.callSid;
-    if (!verifyRelayToken(msg.callSid, msg.customParameters?.relayToken)) {
+    const outboundId = msg.customParameters?.outboundId ?? "";
+    if (!verifyRelayToken(msg.callSid, msg.customParameters?.relayToken, outboundId)) {
       this.log.warn({ callSid: msg.callSid }, "Relay setup with invalid token; closing");
       this.ws.close(1008, "unauthorized");
       return;
     }
-    this.log.info({ callSid: msg.callSid, from: msg.from, direction: msg.direction }, "Relay session started");
+    const outbound = outboundId ? getOutboundCall(Number(outboundId)) : undefined;
+    if (outboundId && !outbound) {
+      this.log.warn({ callSid: msg.callSid, outboundId }, "Relay setup for unknown outbound call; closing");
+      this.ws.close(1008, "unknown outbound call");
+      return;
+    }
+    this.log.info(
+      { callSid: msg.callSid, from: msg.from, direction: msg.direction, outboundId: outbound?.id },
+      "Relay session started",
+    );
     this.ctx = {
       callSid: msg.callSid,
-      callerPhone: msg.from,
+      // On an outbound call `from` is our own Twilio number; the client's number is the record's.
+      callerPhone: outbound ? outbound.phone : msg.from,
+      outbound,
+      endCallAfterReply: () => {
+        this.endRequested = true;
+      },
       log: (obj, text) => this.log.info({ callSid: msg.callSid, ...obj }, text),
     };
-    this.pendingNotes.push(callContextNote(msg.from));
+    this.pendingNotes.push(outbound ? outboundContextNote(outbound) : callContextNote(msg.from));
+  }
+
+  /**
+   * Hang up after the goodbye. Relay doesn't report when TTS finishes playing, so wait roughly as
+   * long as the text takes to say. If the caller speaks first, the hang-up is cancelled.
+   */
+  private scheduleHangup(spokenText: string) {
+    const ms = Math.min(15000, 1500 + spokenText.length * 65);
+    this.hangupTimer = setTimeout(() => {
+      this.log.info({ callSid: this.callSid }, "Ending call after goodbye");
+      this.send({ type: "end", handoffData: JSON.stringify({ reason: "agent_ended" }) });
+    }, ms);
+  }
+
+  private cancelHangup() {
+    if (this.hangupTimer) clearTimeout(this.hangupTimer);
+    this.hangupTimer = null;
   }
 
   private onPrompt(msg: Extract<RelayInbound, { type: "prompt" }>) {
@@ -113,6 +149,7 @@ class CallSession {
     const utterance = msg.voicePrompt?.trim();
     if (!utterance || !this.ctx) return;
     this.log.info({ callSid: this.callSid, caller: utterance }, "Caller said");
+    this.cancelHangup();
 
     // Caller spoke while we were still working, without an interrupt event (TTS hadn't started).
     // Treat it as a barge-in where nothing was heard.
@@ -182,6 +219,16 @@ class CallSession {
         turn.controller.signal,
       );
       if (!turn.interrupted) this.send({ type: "text", token: "", last: true });
+      if (outcome.correctedFalseBooking) {
+        this.pendingNotes.push(
+          "[Note from the system: your last reply told the caller the appointment was booked, but book_consult has not succeeded on this call. The caller then heard a correction saying it isn't booked yet. Read back the day, time, name and email, get a clear yes, then call book_consult.]",
+        );
+        this.endRequested = false; // don't hang up on a caller who was just told something wrong
+      }
+      if (this.endRequested) {
+        this.endRequested = false;
+        if (!turn.interrupted) this.scheduleHangup(outcome.text);
+      }
       this.ctx.lastAgentSaid = turn.interrupted ? turn.heard ?? "" : outcome.text;
       this.log.info(
         {
@@ -211,6 +258,7 @@ class CallSession {
 
   close() {
     this.closed = true;
+    this.cancelHangup();
     this.active?.controller.abort();
     this.log.info({ callSid: this.callSid, messages: this.messages.length }, "Relay session closed");
   }

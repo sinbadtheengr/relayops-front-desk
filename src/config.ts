@@ -48,6 +48,17 @@ export const config = {
   claudeModel: optional("AGENT_MODEL", "claude-opus-5-5"),
   claudeEffort: optional("AGENT_EFFORT", "low") as "low" | "medium" | "high" | "xhigh" | "max",
 
+  /** Password for the /admin call page (HTTP Basic auth, any user name). Empty disables the page. */
+  adminPassword: optional("ADMIN_PASSWORD"),
+  /** Outbound calls may only go to numbers starting with one of these (comma-separated E.164 prefixes). */
+  outboundAllowedPrefixes: optional("OUTBOUND_ALLOWED_PREFIXES", "+1")
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean),
+  outboundMaxPerHour: Number(optional("OUTBOUND_MAX_PER_HOUR", "20")),
+  /** Skip the calling-hours window. For testing only. */
+  outboundIgnoreCallingHours: optional("OUTBOUND_IGNORE_CALLING_HOURS", "false") === "true",
+
   ttsProvider: optional("TTS_PROVIDER"),
   ttsVoice: optional("TTS_VOICE"),
 };

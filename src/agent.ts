@@ -10,7 +10,24 @@ export const REFUSAL_LINE =
   "I'm not able to help with that over the phone, but I'd be happy to have someone from our team follow up with you.";
 const STEP_LIMIT_LINE = "Let me have someone from our team follow up with you on that.";
 
-export type TurnOutcome = { kind: "complete" | "aborted" | "refused"; text: string; steps: number };
+export type TurnOutcome = {
+  kind: "complete" | "aborted" | "refused";
+  text: string;
+  steps: number;
+  /** The reply claimed a booking that was never made, and a spoken correction followed it. */
+  correctedFalseBooking?: boolean;
+};
+
+export const FALSE_BOOKING_CORRECTION =
+  "Sorry, I need to correct myself: that appointment isn't booked yet. Let's finish confirming the details first.";
+
+/** Phrases that tell the caller a booking exists. */
+const BOOKING_CLAIM =
+  /\b(you'?re (all )?(set|booked|confirmed)|you are (all )?(set|booked|confirmed)|i'?ve booked|i have booked|(is|has been|have been|is now) (booked|confirmed|scheduled)|confirmation email (has been|was|is being) sent|(email|confirmation) is on its way)\b/i;
+
+export function claimsBooking(text: string): boolean {
+  return BOOKING_CLAIM.test(text.replace(/[’‘]/g, "'"));
+}
 
 const step: StepFn = (...args) => (config.llmProvider === "ollama" ? ollamaStep(...args) : claudeStep(...args));
 
@@ -39,7 +56,7 @@ export async function runTurn(
   const speak = (raw: string) => {
     // Markdown means nothing on a phone line and TTS may read it out: drop emphasis/heading marks
     // and list dashes at the start of a line.
-    let s = raw.replace(/[*#`]/g, "");
+    let s = raw.replace(/[*#`]/g, "").replace(/\p{Extended_Pictographic}\uFE0F?/gu, "");
     if (!spoken || /\n\s*$/.test(spoken)) s = s.replace(/^\s*[-•]\s?/, "");
     s = s.replace(/\n\s*[-•]\s?/g, "\n");
     if (!s) return;
@@ -86,6 +103,12 @@ export async function runTurn(
 
     if (result.toolUses.length === 0 || result.stop !== "tool_use") {
       messages.push({ role: "assistant", content: result.content });
+      // Truth check: never let a caller hang up believing they're booked when they aren't.
+      if (!ctx.bookedThisCall && claimsBooking(stepText)) {
+        ctx.log({ said: stepText }, "Reply claimed a booking that was not made; correcting");
+        speakLine(FALSE_BOOKING_CORRECTION);
+        return { kind: "complete", text: spoken, steps: i, correctedFalseBooking: true };
+      }
       return { kind: "complete", text: spoken, steps: i };
     }
 

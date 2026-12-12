@@ -10,18 +10,19 @@ const { VoiceResponse } = twilio.twiml;
  * Per-call token passed to Conversation Relay as a <Parameter> and checked in the WebSocket
  * "setup" message, so only sessions started by our own signed webhook can open a relay socket.
  */
-export function relayToken(callSid: string): string {
-  return createHmac("sha256", config.twilioAuthToken).update(`relay:${callSid}`).digest("hex");
+export function relayToken(callSid: string, outboundId = ""): string {
+  // The outbound call id is bound into the token so a session can't be pointed at another record.
+  return createHmac("sha256", config.twilioAuthToken).update(`relay:${callSid}:${outboundId}`).digest("hex");
 }
 
-export function verifyRelayToken(callSid: string, token: unknown): boolean {
+export function verifyRelayToken(callSid: string, token: unknown, outboundId = ""): boolean {
   if (typeof token !== "string") return false;
-  const expected = Buffer.from(relayToken(callSid));
+  const expected = Buffer.from(relayToken(callSid, outboundId));
   const given = Buffer.from(token);
   return expected.length === given.length && timingSafeEqual(expected, given);
 }
 
-function isSignedByTwilio(req: FastifyRequest): boolean {
+export function isSignedByTwilio(req: FastifyRequest): boolean {
   if (!config.validateTwilioSignature) return true;
   const signature = req.headers["x-twilio-signature"];
   if (typeof signature !== "string") return false;
@@ -35,6 +36,25 @@ function isSignedByTwilio(req: FastifyRequest): boolean {
   );
 }
 
+/** TwiML that hands the call to Conversation Relay. */
+export function relayTwiml(callSid: string, greeting: string, outboundId?: number): string {
+  const response = new VoiceResponse();
+  const connect = response.connect({ action: `${config.publicUrl}/call-ended` });
+  const relay = connect.conversationRelay({
+    url: wsUrl(),
+    welcomeGreeting: greeting,
+    welcomeGreetingInterruptible: "any",
+    interruptible: "any",
+    language: "en-US",
+    ...(config.ttsProvider ? { ttsProvider: config.ttsProvider } : {}),
+    ...(config.ttsVoice ? { voice: config.ttsVoice } : {}),
+  });
+  const id = outboundId ? String(outboundId) : "";
+  relay.parameter({ name: "relayToken", value: relayToken(callSid, id) });
+  if (id) relay.parameter({ name: "outboundId", value: id });
+  return response.toString();
+}
+
 export function registerTwimlRoutes(app: FastifyInstance) {
   app.post("/incoming-call", async (req, reply) => {
     if (!isSignedByTwilio(req)) {
@@ -45,20 +65,7 @@ export function registerTwimlRoutes(app: FastifyInstance) {
     const callSid = body.CallSid ?? "";
     req.log.info({ callSid, from: body.From, to: body.To }, "Incoming call");
 
-    const response = new VoiceResponse();
-    const connect = response.connect({ action: `${config.publicUrl}/call-ended` });
-    const relay = connect.conversationRelay({
-      url: wsUrl(),
-      welcomeGreeting: welcomeGreeting(),
-      welcomeGreetingInterruptible: "any",
-      interruptible: "any",
-      language: "en-US",
-      ...(config.ttsProvider ? { ttsProvider: config.ttsProvider } : {}),
-      ...(config.ttsVoice ? { voice: config.ttsVoice } : {}),
-    });
-    relay.parameter({ name: "relayToken", value: relayToken(callSid) });
-
-    return reply.type("text/xml").send(response.toString());
+    return reply.type("text/xml").send(relayTwiml(callSid, welcomeGreeting()));
   });
 
   // <Connect action> fires when the relay session ends; hang up cleanly.
