@@ -1,0 +1,32 @@
+{
+  "name": "relayops-front-desk",
+  "version": "0.1.0",
+  "description": "Open-source AI phone receptionist for med spas: Twilio Conversation Relay + Anthropic Claude",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "build": "tsc -p .",
+    "typecheck": "tsc -p . --noEmit"
+  },
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
+    "@fastify/formbody": "^9.0.2",
+    "@fastify/websocket": "^11.3.8",
+    "@ngrok/ngrok": "^1.8.1",
+    "dotenv": "^18.0.10",
+    "fastify": "^5.12.9",
+    "twilio": "^6.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
