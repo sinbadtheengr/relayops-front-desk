@@ -102,6 +102,54 @@ ollama pull qwen2.5:7b
 
 Then set `LLM_PROVIDER=ollama` in `.env`. The server loads the model into memory at startup, so the first caller doesn't wait for it. Replies from a 7B model are noticeably weaker than Claude's, especially at staying in persona and choosing tools. Use it for development and switch back to Claude for demos.
 
+## Deploy to Cloud Run
+
+The repo includes a [Dockerfile](Dockerfile), so the server runs on Google Cloud Run without ngrok. Cloud Run keeps each call's WebSocket open for up to an hour. Setup scaled to zero, as below, usually stays within Cloud Run's free tier for demo traffic. A Google Cloud billing account is still required, and Claude usage is billed by Anthropic.
+
+Requirements: the [gcloud CLI](https://cloud.google.com/sdk/docs/install), a Google Cloud project with billing linked, and the same Twilio and Anthropic credentials as for running locally.
+
+**1. Set your project and region, and enable the services.** Pick a region close to your callers.
+
+```powershell
+$PROJECT = "your-project-id"
+$REGION = "northamerica-northeast2"
+gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com --project=$PROJECT
+```
+
+**2. Store the secrets in Secret Manager.** Create `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `ANTHROPIC_API_KEY` and, for the reactivation call page, `ADMIN_PASSWORD`. Either use **Security → Secret Manager** in the Cloud Console, or run this once per secret and paste the value when prompted (it isn't saved in your shell history):
+
+```powershell
+Read-Host "Value" -MaskInput | gcloud secrets create TWILIO_AUTH_TOKEN --project=$PROJECT --replication-policy=automatic --data-file=-
+```
+
+`Read-Host -MaskInput` needs PowerShell 7. Then let the Cloud Run service account read the secrets:
+
+```powershell
+$NUMBER = gcloud projects describe $PROJECT --format="value(projectNumber)"
+gcloud projects add-iam-policy-binding $PROJECT --member="serviceAccount:$NUMBER-compute@developer.gserviceaccount.com" --role=roles/secretmanager.secretAccessor --condition=None
+```
+
+**3. Deploy.** Twilio signs each webhook against the public URL, so the server needs its own address in `PUBLIC_URL`. A Cloud Run service URL has the form `https://SERVICE-PROJECTNUMBER.REGION.run.app`, which you can set before the first deploy:
+
+```powershell
+$URL = "https://relayops-front-desk-$NUMBER.$REGION.run.app"
+gcloud run deploy relayops-front-desk --project=$PROJECT --region=$REGION --source=. --allow-unauthenticated --min-instances=0 --max-instances=1 --timeout=3600 --session-affinity --memory=512Mi --set-env-vars="PUBLIC_URL=$URL,LLM_PROVIDER=anthropic,TWILIO_NUMBER=+15555550100" --set-secrets="TWILIO_ACCOUNT_SID=TWILIO_ACCOUNT_SID:latest,TWILIO_AUTH_TOKEN=TWILIO_AUTH_TOKEN:latest,ANTHROPIC_API_KEY=ANTHROPIC_API_KEY:latest,ADMIN_PASSWORD=ADMIN_PASSWORD:latest"
+```
+
+Replace `+15555550100` with your Twilio number. Add any other settings from [Configuration](#configuration) to `--set-env-vars`, or as secrets for keys such as `SENDGRID_API_KEY`. Check that the URL the deploy prints matches `$URL`, then open `$URL/health`.
+
+**4. Point Twilio at it.** In the Twilio Console, set your number's **A call comes in** webhook to `$URL/incoming-call` with **HTTP POST**.
+
+Things to know about this setup:
+
+- **Cold starts.** With `--min-instances=0`, no instance runs while the service is idle, so nothing is billed then. The first call after a quiet spell waits a second or two while an instance starts, well within the time Twilio waits for the webhook. For a period when every call must answer instantly, such as judging, `--min-instances=1` keeps one instance running, which is billed around the clock.
+- **One instance.** `--max-instances=1` is required: the SQLite database and each call's state live inside the instance.
+- **Data doesn't survive restarts.** Cloud Run's disk is temporary, so the demo calendar, leads and outbound call records reset whenever the instance restarts or scales to zero. Use Cal.com for bookings that must persist.
+- **Use Claude here.** Set `LLM_PROVIDER=anthropic`. Ollama would need a separate server of its own with enough memory for the model, which is not part of this setup.
+- **Budget alerts.** To be warned before spending anything unexpected, create one under **Billing → Budgets & alerts**.
+
+To deploy a new version, run the `gcloud run deploy` command again.
+
 ## Configuration
 
 See [.env.example](.env.example). Notable settings:
