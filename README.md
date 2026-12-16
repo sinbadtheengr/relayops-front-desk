@@ -75,7 +75,7 @@ A tool that is already running when the caller barges in, such as a booking, sti
 
 ## Run locally
 
-Requirements: Node 20 or later, a Twilio number, an Anthropic API key, and a free ngrok account.
+Requirements: Node 22.5 or later (for the built-in SQLite module), a Twilio number, an Anthropic API key, and a free ngrok account.
 
 ```powershell
 npm install
