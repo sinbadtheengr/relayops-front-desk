@@ -46,7 +46,16 @@ const modelLine =
     ? `Ollama ${config.ollamaModel} at ${config.ollamaUrl}`
     : `Claude ${config.claudeModel} (effort ${config.claudeEffort})`;
 
+if (config.publicUrl) {
+  const line = "=".repeat(72);
+  console.log(
+    `\n${line}\n  RelayOps Front Desk is live\n\n  Twilio "A call comes in" webhook (HTTP POST):\n    ${config.publicUrl}/incoming-call\n\n  Conversation Relay socket: ${wsUrl()}\n  LLM: ${modelLine}\n  Calendar: ${calendar.kind === "calcom" ? "Cal.com" : "local demo calendar (set CALCOM_API_KEY + CALCOM_EVENT_TYPE_ID for Cal.com)"}\n  Reactivation calls page: ${config.adminPassword ? `${config.publicUrl}/admin` : "off (set ADMIN_PASSWORD)"}\n  Email: ${process.env.SENDGRID_API_KEY && process.env.EMAIL_FROM ? `SendGrid from ${process.env.EMAIL_FROM}` : "dry run to data/outbox (set SENDGRID_API_KEY + EMAIL_FROM to send)"}\n${line}\n`,
+  );
+}
+
+// Load the model after the banner: a cold load of an 8B model can take most of a minute.
 if (config.llmProvider === "ollama") {
+  app.log.info({ model: config.ollamaModel }, "Loading Ollama model (first load after a restart can take up to a minute)");
   try {
     const t0 = Date.now();
     await warmOllama();
@@ -54,13 +63,6 @@ if (config.llmProvider === "ollama") {
   } catch (err) {
     app.log.error({ err }, `Could not load Ollama model "${config.ollamaModel}". Is Ollama running and the model pulled (ollama pull ${config.ollamaModel})?`);
   }
-}
-
-if (config.publicUrl) {
-  const line = "=".repeat(72);
-  console.log(
-    `\n${line}\n  RelayOps Front Desk is live\n\n  Twilio "A call comes in" webhook (HTTP POST):\n    ${config.publicUrl}/incoming-call\n\n  Conversation Relay socket: ${wsUrl()}\n  LLM: ${modelLine}\n  Calendar: ${calendar.kind === "calcom" ? "Cal.com" : "local demo calendar (set CALCOM_API_KEY + CALCOM_EVENT_TYPE_ID for Cal.com)"}\n  Reactivation calls page: ${config.adminPassword ? `${config.publicUrl}/admin` : "off (set ADMIN_PASSWORD)"}\n  Email: ${process.env.SENDGRID_API_KEY && process.env.EMAIL_FROM ? `SendGrid from ${process.env.EMAIL_FROM}` : "dry run to data/outbox (set SENDGRID_API_KEY + EMAIL_FROM to send)"}\n${line}\n`,
-  );
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
