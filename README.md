@@ -133,4 +133,4 @@ See [.env.example](.env.example). Notable settings:
 
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE).
