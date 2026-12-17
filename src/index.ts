@@ -5,6 +5,7 @@ import { config, setPublicUrl, wsUrl } from "./config.js";
 import { registerTwimlRoutes } from "./twiml.js";
 import { registerRelayRoute } from "./relay.js";
 import { registerOutboundRoutes } from "./outbound.js";
+import { registerLandingRoute } from "./landing.js";
 import { warmOllama } from "./providers/ollama.js";
 import { calendar } from "./calendar.js";
 
@@ -22,6 +23,7 @@ app.get("/health", async () => ({ ok: true, publicUrl: config.publicUrl || null 
 registerTwimlRoutes(app);
 registerRelayRoute(app);
 registerOutboundRoutes(app);
+registerLandingRoute(app);
 
 await app.listen({ port: config.port, host: "0.0.0.0" });
 
