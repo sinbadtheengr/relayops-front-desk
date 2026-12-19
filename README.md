@@ -39,8 +39,10 @@ Clinic hours and policies are in the system prompt, so the agent never has to gu
 
 The model can't be trusted to follow every rule, especially a small local one, so these are checked in code:
 
-- **Booking needs a real yes.** `book_consult` only runs if the agent's previous reply read back the day, the caller's name and the email, and the caller's answer is a plain yes. Otherwise the tool returns "not confirmed yet" and nothing is booked.
-- **No false "you're booked".** If a reply tells the caller they're booked or that a confirmation email was sent, and no booking succeeded on this call, the agent immediately says it misspoke and isn't booked yet.
+- **Booking needs a real yes.** `book_consult` only runs if the agent's previous reply read back the day and time, the caller's name and the email letter by letter, and the caller's answer is a plain yes. Otherwise the tool returns "not confirmed yet" and nothing is booked.
+- **No false "you're booked".** If a reply tells the caller they're booked or that a confirmation email was sent, and no booking succeeded on this call, the agent immediately says it misspoke and isn't booked yet. If the caller had just said yes, the model first gets one chance to make the booking for real.
+- **Unfinished bookings come back up.** If a booking was started but not completed and the caller changes the subject, the agent is reminded to answer and then return to it, for up to three replies.
+- **A split answer is one answer.** If the caller says "yes, that's correct" and speaks again before hearing a reply, both parts count as the answer to the read-back.
 - **Failures are explicit.** Every failed or rejected tool result tells the model that nothing happened, and rejected inputs are logged.
 - **Inputs are forgiving.** Slots use clinic-local times such as `2026-12-15T13:00`, emails spoken as "j, l, e, e at example dot com" are turned into addresses, and prices come with the words to say.
 - **Speech is clean.** Markdown, list dashes and emoji are stripped before text reaches TTS.
@@ -162,7 +164,7 @@ See [.env.example](.env.example). Notable settings:
 | `OLLAMA_URL` | `http://127.0.0.1:11434` | Where Ollama is listening |
 | `AGENT_MODEL` | `claude-opus-5-5` | Any Claude model id |
 | `AGENT_EFFORT` | `low` | Lower values reply faster; raise this if replies need more reasoning |
-| `CLINIC_CONFIG` | `config/clinic.json` | Clinic name, hours, policies and service menu |
+| `CLINIC_CONFIG` | `config/clinic.json` | Clinic name, hours, policies, service menu and `speechHints` (words for speech recognition to expect) |
 | `CALCOM_API_KEY` / `CALCOM_EVENT_TYPE_ID` | unset | Use Cal.com for availability and bookings. Unset means the local demo calendar |
 | `SENDGRID_API_KEY` / `EMAIL_FROM` | unset | Send confirmation emails. Unset means they're written to `data/outbox/` |
 | `CLINIC_NOTIFY_EMAIL` | unset | Staff address for new-lead notifications |

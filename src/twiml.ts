@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import twilio from "twilio";
+import { speechHints } from "./clinic.js";
 import { config, wsUrl } from "./config.js";
 import { welcomeGreeting } from "./prompt.js";
 
@@ -46,6 +47,7 @@ export function relayTwiml(callSid: string, greeting: string, outboundId?: numbe
     welcomeGreetingInterruptible: "any",
     interruptible: "any",
     language: "en-US",
+    hints: speechHints(),
     ...(config.ttsProvider ? { ttsProvider: config.ttsProvider } : {}),
     ...(config.ttsVoice ? { voice: config.ttsVoice } : {}),
   });

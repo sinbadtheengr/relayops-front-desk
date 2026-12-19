@@ -25,6 +25,32 @@
     "Please give at least 24 hours notice to cancel or reschedule.",
     "Clients must be 18 or older for injectable treatments."
   ],
+  "speechHints": [
+    "Botox",
+    "Dysport",
+    "neuromodulator",
+    "lip filler",
+    "dermal filler",
+    "cheek filler",
+    "chin filler",
+    "jawline",
+    "hyaluronic acid",
+    "syringe",
+    "forehead lines",
+    "frown lines",
+    "crow's feet",
+    "laser hair removal",
+    "chemical peel",
+    "microneedling",
+    "HydraFacial",
+    "consultation",
+    "pregnant",
+    "breastfeeding",
+    "Gmail",
+    "Hotmail",
+    "Outlook",
+    "iCloud"
+  ],
   "services": [
     {
       "id": "neuromodulator",

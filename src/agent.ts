@@ -3,7 +3,7 @@ import { config } from "./config.js";
 import { claudeStep, isRetryableStepError } from "./providers/anthropic.js";
 import { ollamaStep } from "./providers/ollama.js";
 import type { StepFn, StepResult, Transcript } from "./providers/types.js";
-import { executeTool, toolFiller, type ToolContext } from "./tools.js";
+import { BOOKING_REMINDER_TURNS, executeTool, isPlainYes, toolFiller, type ToolContext } from "./tools.js";
 
 const MAX_STEPS = 6;
 export const REFUSAL_LINE =
@@ -21,12 +21,19 @@ export type TurnOutcome = {
 export const FALSE_BOOKING_CORRECTION =
   "Sorry, I need to correct myself: that appointment isn't booked yet. Let's finish confirming the details first.";
 
+/** Spoken when the model returns nothing at all, so the caller never gets dead air. */
+const EMPTY_REPLY_LINE = "Sorry, could you repeat that?";
+
+const BOOK_NOW_NOTE =
+  "[Note from the system: you told the caller the consultation is booked, but you never called book_consult, so nothing is booked. The caller has just said yes. Call book_consult now with the details you read back. Say nothing first.]";
+
 /** Phrases that tell the caller a booking exists. */
 const BOOKING_CLAIM =
-  /\b(you'?re (all )?(set|booked|confirmed)|you are (all )?(set|booked|confirmed)|i'?ve booked|i have booked|(is|has been|have been|is now) (booked|confirmed|scheduled)|confirmation email (has been|was|is being) sent|(email|confirmation) is on its way)\b/i;
+  /\b(you'?re (all )?(set|booked|confirmed)|you are (all )?(set|booked|confirmed)|i'?ve booked|i have booked|i(?:'ve got| have)\b(?:(?!\bnot\b|n't|\bonce\b|\bto be\b|i'll\b|i will\b|(?<![ap]\.m)\.\s+[a-z])[^?!]){1,80}\bbooked\b(?! (?:up|solid))|(is|has been|have been|is now) (booked|confirmed|scheduled)|confirmation email (has been|was|is being) sent|(email|confirmation) is on its way|look(ing)? forward to seeing you)\b/i;
 
 export function claimsBooking(text: string): boolean {
-  return BOOKING_CLAIM.test(text.replace(/[’‘]/g, "'"));
+  // "Nothing has been booked" is the truth, not a claim.
+  return BOOKING_CLAIM.test(text.replace(/[’‘]/g, "'").replace(/\b(nothing|no \w+) (is|has been|was) (booked|confirmed|scheduled)\b/gi, ""));
 }
 
 const step: StepFn = (...args) => (config.llmProvider === "ollama" ? ollamaStep(...args) : claudeStep(...args));
@@ -71,6 +78,9 @@ export async function runTurn(
     atBoundary = true;
   };
 
+  // The model claimed a booking during this turn that hasn't been made (yet).
+  let falseClaim = false;
+
   for (let i = 1; i <= MAX_STEPS; i++) {
     let stepText = "";
     let result: StepResult;
@@ -102,12 +112,28 @@ export async function runTurn(
     }
 
     if (result.toolUses.length === 0 || result.stop !== "tool_use") {
-      messages.push({ role: "assistant", content: result.content });
+      messages.push({
+        role: "assistant",
+        content: result.content.length ? result.content : [{ type: "text", text: EMPTY_REPLY_LINE }],
+      });
       // Truth check: never let a caller hang up believing they're booked when they aren't.
-      if (!ctx.bookedThisCall && claimsBooking(stepText)) {
+      const claimed = !ctx.bookedThisCall && claimsBooking(stepText);
+      if (claimed) ctx.bookingReminders = BOOKING_REMINDER_TURNS;
+      if (claimed && !falseClaim && i < MAX_STEPS && isPlainYes(ctx.lastCallerSaid ?? "")) {
+        // The caller did agree, so give the model one chance to make the claim true.
+        ctx.log({ said: stepText }, "Reply claimed a booking that was not made; asking the model to book it");
+        falseClaim = true;
+        messages.push({ role: "user", content: [{ type: "text", text: BOOK_NOW_NOTE }] });
+        continue;
+      }
+      if (!ctx.bookedThisCall && (claimed || falseClaim)) {
         ctx.log({ said: stepText }, "Reply claimed a booking that was not made; correcting");
         speakLine(FALSE_BOOKING_CORRECTION);
         return { kind: "complete", text: spoken, steps: i, correctedFalseBooking: true };
+      }
+      if (!spoken.trim()) {
+        ctx.log({}, "Model returned an empty reply");
+        speakLine(EMPTY_REPLY_LINE);
       }
       return { kind: "complete", text: spoken, steps: i };
     }
@@ -132,5 +158,9 @@ export async function runTurn(
 
   speakLine(STEP_LIMIT_LINE);
   messages.push({ role: "assistant", content: [{ type: "text", text: STEP_LIMIT_LINE }] });
+  if (falseClaim && !ctx.bookedThisCall) {
+    speakLine(FALSE_BOOKING_CORRECTION);
+    return { kind: "complete", text: spoken, steps: MAX_STEPS, correctedFalseBooking: true };
+  }
   return { kind: "complete", text: spoken, steps: MAX_STEPS };
 }

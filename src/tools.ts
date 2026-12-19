@@ -19,6 +19,8 @@ export interface ToolContext {
   outbound?: OutboundCall;
   /** Set once book_consult succeeds on this call. */
   bookedThisCall?: boolean;
+  /** A booking was started but not completed: how many more turns to remind the model about it. */
+  bookingReminders?: number;
   /** Hang up once the agent's current reply has been spoken. */
   endCallAfterReply?: () => void;
   log: (obj: object, msg: string) => void;
@@ -44,10 +46,58 @@ const AFFIRMATIVE = /\b(yes|yeah|yep|yup|correct|right|sure|absolutely|definitel
 const NEGATIVE = /\b(no|nope|not|wrong|wait|actually|change|hold on)\b/i;
 const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 
+/** How many caller turns an unfinished booking is brought up again, so the agent doesn't nag. */
+export const BOOKING_REMINDER_TURNS = 3;
+
+const SPOKEN_SYMBOLS: Record<string, string> = { ".": "dot", "_": "underscore", "-": "dash", "+": "plus" };
+const DIGITS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+
+/** "jlee@example.com" -> "j, l, e, e at example dot com" */
+export function spellEmail(address: string): string {
+  const [local, domain = ""] = address.toLowerCase().split("@");
+  return `${[...local].map((c) => SPOKEN_SYMBOLS[c] ?? c).join(", ")} at ${domain.replace(/\./g, " dot ")}`;
+}
+
+/** Did this speech spell the part before the @ one character at a time, and say the domain? */
+export function spelledOut(address: string, speech: string): boolean {
+  const [local, domain = ""] = address.toLowerCase().split("@");
+  const said = speech.toLowerCase();
+  const chars = [...local].map((c) => {
+    if (/[0-9]/.test(c)) return `(?:${c}|${DIGITS[Number(c)]})`;
+    if (c === ".") return "(?:dot|period|point)";
+    if (c === "-") return "(?:dash|hyphen)";
+    return SPOKEN_SYMBOLS[c] ?? c.replace(/[^a-z0-9]/g, "\\$&");
+  });
+  const spelled = new RegExp(`(?<![a-z0-9])(?<!(?<![a-z0-9'’])[a-z0-9][^a-z0-9]+)${chars.join("[^a-z0-9]+")}(?![a-z0-9])`);
+  const flat = squash(said);
+  return spelled.test(said) && (flat.includes(squash(domain)) || flat.includes(squash(domain.replace(/\./g, "dot"))));
+}
+
+const HOURS = ["twelve", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven"];
+const MINUTES: Record<number, string> = { 15: "fifteen", 30: "thirty", 45: "forty[\\s-]?five" };
+
+/** Did this speech say the appointment's clock time? Accepts "3:30 PM", "three thirty", "3 PM", "noon". */
+export function saidTime(stamp: string, speech: string): boolean {
+  const [h, m] = stamp.slice(11, 16).split(":").map(Number);
+  const hour = `(?:${h % 12 || 12}|${HOURS[h % 12]}${h === 12 && m === 0 ? "|noon" : ""})`;
+  const mm = String(m).padStart(2, "0");
+  const rest = m === 0
+    ? "(?::00)?(?![:\\d])(?!\\s*(?:thirty|fifteen|forty))"
+    : `(?::|\\s)?(?:${mm}${MINUTES[m] ? `|${MINUTES[m]}` : ""})\\b`;
+  // A bare "3" could be a date or a letter in an email, so a whole hour needs am/pm or similar.
+  const suffix = m === 0 && h !== 12 ? "\\s*(?:[ap]\\.?\\s?m\\b|o'?clock|in the (?:morning|afternoon|evening))" : "";
+  return new RegExp(`(?<![:\\w])${hour}${rest}${suffix}`, "i").test(speech.replace(/’/g, "'"));
+}
+
+/** Does this reply agree, with no sign of a correction? */
+export function isPlainYes(reply: string): boolean {
+  return AFFIRMATIVE.test(reply) && !NEGATIVE.test(reply);
+}
+
 /**
  * The server, not the model, decides whether the caller confirmed a booking: the agent's previous
- * turn must have read back the day, the caller's name and the email, and the caller's reply to it
- * must be a plain yes. Models (small local ones especially) set `caller_confirmed` on their own.
+ * turn must have read back the day, the caller's name and the email letter by letter, and the caller's
+ * reply to it must be a plain yes. Models (small local ones especially) set `caller_confirmed` on their own.
  */
 export function confirmationProblem(
   input: { start: string; name: string; email?: string },
@@ -56,18 +106,22 @@ export function confirmationProblem(
   const start = new Date(input.start);
   if (Number.isNaN(start.getTime())) return null; // the calendar rejects it with a clearer message
   const heard = squash(ctx.lastAgentSaid ?? "");
-  const weekday = spokenDateTime(start, clinic.timeZone).split(",")[0];
+  const when = spokenDateTime(start, clinic.timeZone);
+  const weekday = when.split(",")[0];
   const firstName = input.name.trim().split(/\s+/)[0];
   const missing = [
-    !heard.includes(squash(weekday)) && "the day and time",
+    !(heard.includes(squash(weekday)) && saidTime(zonedStamp(start, clinic.timeZone), ctx.lastAgentSaid ?? "")) &&
+      `the day and time (${when})`,
     !heard.includes(squash(firstName)) && "the caller's name",
-    input.email && !heard.includes(squash(input.email.split("@")[0])) && "the email address, letter by letter",
+    input.email && !spelledOut(input.email, ctx.lastAgentSaid ?? "") && "the email address, letter by letter",
   ].filter(Boolean);
   const reply = ctx.lastCallerSaid ?? "";
-  if (missing.length || !AFFIRMATIVE.test(reply) || NEGATIVE.test(reply)) {
+  if (missing.length || !isPlainYes(reply)) {
     return (
       `Not confirmed yet. In one short turn, read back ${missing.length ? missing.join(", ") : "the details"}` +
-      " (day, time, name and email) and ask the caller to confirm. Call book_consult again only after they say yes."
+      ", so the caller hears the day, time, name and email together, and ask them to confirm." +
+      (input.email ? ` Say the email exactly like this: "${spellEmail(input.email)}".` : "") +
+      " Call book_consult again only after they say yes."
     );
   }
   return null;
@@ -183,6 +237,7 @@ const bookConsult = defineTool({
     const unconfirmed = confirmationProblem(input, ctx);
     if (unconfirmed) {
       ctx.log({ tool: "book_consult", caller: ctx.lastCallerSaid }, "Booking held for confirmation");
+      ctx.bookingReminders = BOOKING_REMINDER_TURNS;
       return { booked: false, error: unconfirmed, note: NOT_DONE };
     }
     const phoneNumber = input.phone ?? ctx.callerPhone;
@@ -210,6 +265,8 @@ const bookConsult = defineTool({
     if (!result.ok) return { booked: false, error: result.error, note: NOT_DONE };
     setLeadStatus(ctx.leadId, "booked");
     ctx.bookedThisCall = true;
+    ctx.bookingReminders = 0;
+    ctx.lastAgentSaid = ""; // this read-back is used up; it can't confirm a second booking
     if (ctx.outbound) updateOutboundCall(ctx.outbound.id, { outcome: "rebooked" });
 
     let email: { sent: boolean; mode?: string } = { sent: false };
@@ -241,6 +298,7 @@ const captureLead = defineTool({
   async run(input, ctx) {
     const phoneNumber = input.phone ?? ctx.callerPhone;
     ctx.leadId = insertLead({ callSid: ctx.callSid, ...input, phone: phoneNumber, status: "new" });
+    ctx.bookingReminders = 0; // the team takes it from here
     const notify = process.env.CLINIC_NOTIFY_EMAIL?.trim();
     if (notify) {
       const lines = [

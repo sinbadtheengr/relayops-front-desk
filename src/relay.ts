@@ -5,7 +5,7 @@ import { runTurn } from "./agent.js";
 import { callContextNote, outboundContextNote } from "./prompt.js";
 import { getOutboundCall } from "./store.js";
 import type { Transcript } from "./providers/types.js";
-import type { ToolContext } from "./tools.js";
+import { BOOKING_REMINDER_TURNS, type ToolContext } from "./tools.js";
 import { verifyRelayToken } from "./twiml.js";
 
 /** Messages Conversation Relay sends us. https://www.twilio.com/docs/voice/conversationrelay/websocket-messages */
@@ -63,6 +63,8 @@ class CallSession {
   /** Set by record_outreach_outcome: hang up once the current reply has been spoken. */
   private endRequested = false;
   private hangupTimer: NodeJS.Timeout | null = null;
+  /** What the caller said in turns we never got to answer: they are still replying to our last line. */
+  private unanswered = "";
 
   constructor(
     private ws: WebSocket,
@@ -198,9 +200,12 @@ class CallSession {
     this.appendUser([
       ...this.pendingNotes.map((text) => ({ type: "text" as const, text })),
       { type: "text", text: utterance },
+      ...(this.ctx.bookingReminders ? [{ type: "text" as const, text: BOOKING_REMINDER }] : []),
     ]);
     this.pendingNotes = [];
-    this.ctx.lastCallerSaid = utterance;
+    // "Yes, that's correct." + (pause) + "I have another question." is one answer to our read-back.
+    this.ctx.lastCallerSaid = [this.unanswered, utterance].filter(Boolean).join(" ");
+    const reminded = !!this.ctx.bookingReminders;
 
     const turn: ActiveTurn = { id: this.nextTurnId++, controller: new AbortController(), interrupted: false };
     this.active = turn;
@@ -221,15 +226,24 @@ class CallSession {
       if (!turn.interrupted) this.send({ type: "text", token: "", last: true });
       if (outcome.correctedFalseBooking) {
         this.pendingNotes.push(
-          "[Note from the system: your last reply told the caller the appointment was booked, but book_consult has not succeeded on this call. The caller then heard a correction saying it isn't booked yet. Read back the day, time, name and email, get a clear yes, then call book_consult.]",
+          "[Note from the system: your last reply told the caller the appointment was booked, but book_consult has not succeeded on this call. The caller then heard a correction saying it isn't booked yet.]",
         );
+        this.ctx.bookingReminders = BOOKING_REMINDER_TURNS;
         this.endRequested = false; // don't hang up on a caller who was just told something wrong
       }
       if (this.endRequested) {
         this.endRequested = false;
         if (!turn.interrupted) this.scheduleHangup(outcome.text);
       }
-      this.ctx.lastAgentSaid = turn.interrupted ? turn.heard ?? "" : outcome.text;
+      if (turn.interrupted && !turn.heard) {
+        // Nothing reached the caller, so what they heard last is still our previous line.
+        this.unanswered = this.ctx.lastCallerSaid ?? "";
+      } else {
+        this.unanswered = "";
+        this.ctx.lastAgentSaid = turn.interrupted ? turn.heard : outcome.text;
+        // Count a reminder only when the caller heard the reply, and not on the turn that set it.
+        if (reminded && !outcome.correctedFalseBooking && this.ctx.bookingReminders) this.ctx.bookingReminders--;
+      }
       this.log.info(
         {
           callSid: this.callSid,
@@ -263,6 +277,10 @@ class CallSession {
     this.log.info({ callSid: this.callSid, messages: this.messages.length }, "Relay session closed");
   }
 }
+
+/** Sent with the caller's words while a booking is unfinished. */
+const BOOKING_REMINDER =
+  "[Note from the system: the consultation is NOT booked yet. First answer what the caller just said. Then, in the same reply, return to the booking: read back the day, time, name, and the email letter by letter, and ask them to confirm. If they have just said yes to exactly that, call book_consult now. If they no longer want it, or are saying goodbye, tell them nothing has been booked.]";
 
 function interruptNote(heard: string): string {
   return heard

@@ -26,6 +26,8 @@ const ClinicSchema = z.object({
     description: z.string(),
   }),
   policies: z.array(z.string()).default([]),
+  /** Words callers are likely to say, passed to speech recognition (brand and treatment names). */
+  speechHints: z.array(z.string()).default([]),
   services: z.array(
     z.object({
       id: z.string(),
@@ -48,6 +50,12 @@ export const WEEKDAYS: Weekday[] = ["sunday", "monday", "tuesday", "wednesday", 
 export const clinic: Clinic = ClinicSchema.parse(
   JSON.parse(readFileSync(resolve(process.env.CLINIC_CONFIG || "config/clinic.json"), "utf8")),
 );
+
+/** Comma-separated `hints` for Conversation Relay's speech recognition. */
+export function speechHints(): string {
+  const phrases = [clinic.name, ...(clinic.speechHints.length ? clinic.speechHints : clinic.services.map((s) => s.name))];
+  return [...new Set(phrases.map((p) => p.replace(/,/g, " ").replace(/\s+/g, " ").trim()).filter(Boolean))].join(", ");
+}
 
 function to12h(hhmm: string): string {
   const [h, m] = hhmm.split(":").map(Number);
